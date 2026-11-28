@@ -1,0 +1,40 @@
+name: "Build and release Aseprite (macOS arm64) [LATEST / ROLLING]"
+
+on:
+  # Optional weekly check (Monday at 09:17 UTC). Uncomment both lines to enable.
+  # schedule:
+  #   - cron: '17 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional upstream release tag (blank = newest stable or beta)"
+        required: false
+        type: string
+        default: ''
+      force_rebuild:
+        description: "Rebuild even if a matching release exists"
+        type: boolean
+        default: false
+      use_cache:
+        description: "Restore and save build caches (private repositories only)"
+        type: boolean
+        default: true
+      keep_artifacts:
+        description: "Keep Actions artifacts for 7 days instead of 1"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/_build_aseprite.yml
+    with:
+      channel: latest
+      target: macos
+      package: app
+      version: ${{ inputs.version || '' }}
+      force_rebuild: ${{ inputs.force_rebuild || false }}
+      use_cache: ${{ github.event_name != 'workflow_dispatch' || inputs.use_cache }}
+      keep_artifacts: ${{ github.event_name != 'workflow_dispatch' || inputs.keep_artifacts }}

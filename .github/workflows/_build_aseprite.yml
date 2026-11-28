@@ -25,9 +25,9 @@ on:
         type: boolean
         default: true
 
-# Serialize equivalent requests through the release check and publish job.
+# Serialize matching target/package requests across all release channels.
 concurrency:
-  group: aseprite-build-${{ inputs.channel }}-${{ inputs.target }}-${{ inputs.package }}
+  group: aseprite-build-${{ inputs.target }}-${{ inputs.package }}
   cancel-in-progress: false
 
 permissions:
@@ -68,13 +68,29 @@ jobs:
           VERSION: ${{ inputs.version }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
-          case "$CHANNEL" in stable|beta) ;; *) exit 1 ;; esac
+          case "$CHANNEL" in stable|beta|latest) ;; *) echo "::error::Unsupported release channel: $CHANNEL"; exit 1 ;; esac
           case "$PACKAGE" in executable|app) ;; *) exit 1 ;; esac
           if [[ -n "$VERSION" ]]; then
             tag="$VERSION"
             [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+(-[A-Za-z0-9.-]+)?$ ]]
           elif [[ "$CHANNEL" == stable ]]; then
             tag=$(gh api repos/aseprite/aseprite/releases/latest --jq '.tag_name')
+          elif [[ "$CHANNEL" == latest ]]; then
+            # Rank official stable and beta releases numerically, not by date.
+            # Missing numeric components are zero; stable outranks beta at the
+            # same base version. Only published, non-draft releases qualify.
+            tag=$(gh api --paginate 'repos/aseprite/aseprite/releases?per_page=100' |
+              jq -ser '
+                def version_key:
+                  capture("^v(?<major>[0-9]+)\\.(?<minor>[0-9]+)(?:\\.(?<patch>[0-9]+))?(?:\\.(?<hotfix>[0-9]+))?(?:-beta[.-]?(?<beta>[0-9]+))?$"; "i") |
+                  [(.major|tonumber), (.minor|tonumber), ((.patch // "0")|tonumber),
+                   ((.hotfix // "0")|tonumber), (if .beta == null then 1 else 0 end),
+                   ((.beta // "0")|tonumber)];
+                [.[][] | select(.draft == false and .published_at != null) |
+                  . as $release | (.tag_name | version_key) as $key |
+                  select($release.prerelease == ($key[4] == 0)) |
+                  {tag: $release.tag_name, key: $key, published: $release.published_at}] |
+                sort_by(.key, .published, .tag) | last | .tag // error("No published stable or beta release found")')
           else
             tag=$(gh api --paginate 'repos/aseprite/aseprite/releases?per_page=100' |
               jq -sr '[.[][] | select(.prerelease and (.draft | not)) |
@@ -86,7 +102,9 @@ jobs:
             exit 1
           fi
           # Explicit tag overrides may select a different release channel.
-          prerelease=$(gh api "repos/aseprite/aseprite/releases/tags/$tag" --jq '.prerelease')
+          prerelease=$(gh api "repos/aseprite/aseprite/releases/tags/$tag" |
+            jq -er 'if .draft == false and .published_at != null then (.prerelease | tostring)
+              else error("The requested release is not published") end')
           [[ "$prerelease" == true || "$prerelease" == false ]]
           case "$TARGET:$PACKAGE" in
             all:executable)
@@ -104,7 +122,9 @@ jobs:
           fi
           [[ "$source" =~ ^[0-9a-f]{40}$ ]]
           workflow_hash=$(sha256sum builder-config/.github/workflows/_build_aseprite.yml | cut -d' ' -f1)
-          fingerprint=$(printf '%s\n' "$source" "$tag" "$CHANNEL" "$TARGET" "$PACKAGE" "$matrix" "$workflow_hash" | sha256sum | cut -d' ' -f1)
+          # The selection channel does not change the binary. Include the actual
+          # upstream prerelease status so a promoted release is classified correctly.
+          fingerprint=$(printf '%s\n' "$source" "$tag" "$prerelease" "$TARGET" "$PACKAGE" "$matrix" "$workflow_hash" | sha256sum | cut -d' ' -f1)
           private=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.private')
           [[ "$private" == true || "$private" == false ]]
           expected=$(jq -c --arg tag "$tag" --arg package "$PACKAGE" \
