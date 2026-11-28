@@ -8,6 +8,18 @@ on:
         required: false
         type: string
         default: ''
+      force_rebuild:
+        description: "Rebuild even if a matching release exists"
+        type: boolean
+        default: false
+      use_cache:
+        description: "Restore and save build caches (private repositories only)"
+        type: boolean
+        default: true
+      keep_artifacts:
+        description: "Keep Actions artifacts for 7 days instead of 1"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -20,3 +32,6 @@ jobs:
       target: macos
       package: app
       version: ${{ inputs.version || '' }}
+      force_rebuild: ${{ inputs.force_rebuild || false }}
+      use_cache: ${{ github.event_name != 'workflow_dispatch' || inputs.use_cache }}
+      keep_artifacts: ${{ github.event_name != 'workflow_dispatch' || inputs.keep_artifacts }}

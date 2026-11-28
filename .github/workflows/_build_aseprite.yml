@@ -15,6 +15,20 @@ on:
       version:
         type: string
         default: ''
+      force_rebuild:
+        type: boolean
+        default: false
+      use_cache:
+        type: boolean
+        default: true
+      keep_artifacts:
+        type: boolean
+        default: true
+
+# Serialize equivalent requests through the release check and publish job.
+concurrency:
+  group: aseprite-build-${{ inputs.channel }}-${{ inputs.target }}-${{ inputs.package }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -30,7 +44,19 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       matrix: ${{ steps.release.outputs.matrix }}
+      source: ${{ steps.release.outputs.source }}
+      fingerprint: ${{ steps.release.outputs.fingerprint }}
+      skip: ${{ steps.release.outputs.skip }}
+      private: ${{ steps.release.outputs.private }}
     steps:
+      - name: Checkout builder configuration for fingerprint
+        uses: actions/checkout@v7.0.1
+        with:
+          path: builder-config
+          sparse-checkout: .github/workflows/_build_aseprite.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Resolve upstream release and build targets
         id: release
         env:
@@ -39,6 +65,7 @@ jobs:
           TARGET: ${{ inputs.target }}
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           case "$CHANNEL" in stable|beta) ;; *) exit 1 ;; esac
           case "$PACKAGE" in executable|app) ;; *) exit 1 ;; esac
@@ -65,12 +92,42 @@ jobs:
               matrix='{"include":[{"os":"macos-15","arch":"arm64","platform":"macos"}]}' ;;
             *) echo '::error::Unsupported target/package combination.'; exit 1 ;;
           esac
-          printf 'tag=%s\nmatrix=%s\n' "$tag" "$matrix" >> "$GITHUB_OUTPUT"
-          printf '### Aseprite %s (%s)\n' "$tag" "$CHANNEL" >> "$GITHUB_STEP_SUMMARY"
+          # Pin the peeled commit, not merely the mutable release tag.
+          refs=$(git ls-remote https://github.com/aseprite/aseprite.git \
+            "refs/tags/$tag" "refs/tags/$tag^{}")
+          source=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag^{}" '$2==ref {print $1}')
+          if [[ -z "$source" ]]; then
+            source=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2==ref {print $1}')
+          fi
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          workflow_hash=$(sha256sum builder-config/.github/workflows/_build_aseprite.yml | cut -d' ' -f1)
+          fingerprint=$(printf '%s\n' "$source" "$tag" "$CHANNEL" "$TARGET" "$PACKAGE" "$matrix" "$workflow_hash" | sha256sum | cut -d' ' -f1)
+          private=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.private')
+          [[ "$private" == true || "$private" == false ]]
+          expected=$(jq -c --arg tag "$tag" --arg package "$PACKAGE" \
+            '[.include[] | "Aseprite-"+$tag+"-"+.platform+"-"+.arch+"-"+$package+".zip"]' <<< "$matrix")
+          skip=false
+          printf '### Aseprite %s (%s)\n\nSource commit: `%s`\n' "$tag" "$CHANNEL" "$source" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$FORCE_REBUILD" != true ]]; then
+            # Only a published release containing all nonempty expected assets counts.
+            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | \
+              jq -sr --arg marker "Build fingerprint: $fingerprint" --argjson expected "$expected" '
+                [.[][] | select(.draft == false) |
+                 select((.body // "" | split("\n") | index($marker)) != null) |
+                 select(([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | unique | sort) == ($expected | sort))] |
+                sort_by(.published_at) | last | .html_url // empty')
+            if [[ -n "$existing" ]]; then
+              skip=true
+              printf '\n### Existing build reused\n%s\n\nEnable force_rebuild to compile again.\n' "$existing" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          printf 'tag=%s\nmatrix=%s\nsource=%s\nfingerprint=%s\nskip=%s\nprivate=%s\n' \
+            "$tag" "$matrix" "$source" "$fingerprint" "$skip" "$private" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.platform }}-${{ matrix.arch }} (${{ inputs.package }})
     needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -81,12 +138,17 @@ jobs:
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
       PACKAGE: ${{ inputs.package }}
+      BUILD_TYPE: Release
+      USE_CCACHE: ${{ inputs.use_cache && needs.resolve.outputs.private == 'true' && matrix.platform != 'windows' && 'ON' || 'OFF' }}
     steps:
+      - name: Start build timer
+        run: echo "BUILD_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout exact upstream source and submodules
         uses: actions/checkout@v7.0.1
         with:
           repository: aseprite/aseprite
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.source }}
           path: aseprite
           submodules: recursive
           persist-credentials: false
@@ -94,11 +156,21 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y clang g++ ninja-build unzip zip xvfb xauth \
-            libpixman-1-dev libfreetype6-dev libharfbuzz-dev zlib1g-dev \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
-            libfontconfig1-dev libssl-dev
+          packages=(clang g++ ninja-build unzip zip xvfb xauth
+            libpixman-1-dev libfreetype6-dev libharfbuzz-dev zlib1g-dev
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+            libfontconfig1-dev libssl-dev)
+          if [[ "$USE_CCACHE" == ON ]]; then packages+=(ccache); fi
+          missing=()
+          for pkg in "${packages[@]}"; do
+            if [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)" != 'install ok installed' ]]; then
+              missing+=("$pkg")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get update -qq
+            sudo apt-get install -y "${missing[@]}"
+          fi
 
       - name: Set up Visual C++
         if: runner.os == 'Windows'
@@ -106,17 +178,45 @@ jobs:
         with:
           arch: x64
 
-      - name: Check build tools and architecture
+      - name: Install ccache on macOS if needed
+        if: runner.os == 'macOS' && env.USE_CCACHE == 'ON'
+        run: |
+          if ! command -v ccache >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache
+          fi
+
+      - name: Check tools and calculate safe parallelism
+        id: tools
         run: |
           cmake --version
           ninja --version
           git --version
-          if [[ "$PLATFORM" == macos ]]; then
-            [[ "$(uname -m)" == arm64 ]]
-            xcodebuild -version
-          fi
+          case "$PLATFORM" in
+            macos)
+              [[ "$(uname -m)" == arm64 ]]
+              xcodebuild -version
+              cores=$(sysctl -n hw.logicalcpu)
+              bytes=$(sysctl -n hw.memsize)
+              toolchain=$({ clang --version; xcodebuild -version; xcrun --sdk macosx --show-sdk-version; } | git hash-object --stdin) ;;
+            linux)
+              cores=$(nproc)
+              bytes=$(awk '/^MemTotal:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+              toolchain=$(clang --version | git hash-object --stdin) ;;
+            windows)
+              cores=${NUMBER_OF_PROCESSORS:-2}
+              bytes=$(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory' | tr -d '\r\n')
+              toolchain=msvc ;;
+          esac
+          # Reserve 1 GiB for the OS; allow ~2 GiB per C++ compile job.
+          [[ "$cores" =~ ^[0-9]+$ && "$bytes" =~ ^[0-9]+$ ]]
+          jobs=$(( (bytes - 1073741824) / 2147483648 ))
+          if (( jobs < 1 )); then jobs=1; fi
+          if (( jobs > cores )); then jobs=$cores; fi
+          printf 'jobs=%s\ntoolchain=%s\n' "$jobs" "$toolchain" >> "$GITHUB_OUTPUT"
+          printf 'CPU cores: %s; compiler jobs: %s; RAM: %s MiB\n' "$cores" "$jobs" "$((bytes/1048576))" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Download the matching Skia build
+      - name: Resolve matching Skia URL
+        id: skia
         working-directory: aseprite
         run: |
           url=$(bash laf/misc/skia-url.sh release "$PLATFORM" "$ARCH" | xargs)
@@ -124,14 +224,60 @@ jobs:
             https://github.com/aseprite/skia/releases/download/*/*.zip) ;;
             *) echo "::error::Unexpected Skia URL: $url"; exit 1 ;;
           esac
+          key=$(printf '%s' "$url" | git hash-object --stdin)
+          printf 'url=%s\nkey=%s\n' "$url" "$key" >> "$GITHUB_OUTPUT"
+          printf 'Skia: %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore Skia dependency cache
+        id: skia-cache
+        if: inputs.use_cache && needs.resolve.outputs.private == 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: aseprite/skia
+          key: skia-v1-${{ matrix.os }}-${{ matrix.arch }}-${{ steps.skia.outputs.key }}
+
+      - name: Download Skia on cache miss
+        if: steps.skia-cache.outputs.cache-hit != 'true'
+        working-directory: aseprite
+        env:
+          SKIA_URL: ${{ steps.skia.outputs.url }}
+        run: |
+          rm -rf skia
           curl --fail --location --retry 3 --ssl-revoke-best-effort \
-            --output skia.zip "$url"
+            --output skia.zip "$SKIA_URL"
           unzip -q skia.zip -d skia
           rm skia.zip
+
+      - name: Verify Skia libraries
+        working-directory: aseprite
+        run: |
           lib=libskia.a
           if [[ "$PLATFORM" == windows ]]; then lib=skia.lib; fi
-          test -f "skia/out/Release-$ARCH/$lib"
-          printf 'Skia: %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+          test -s "skia/out/Release-$ARCH/$lib"
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        if: env.USE_CCACHE == 'ON'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          # Unique immutable save key, with fallback across source versions.
+          key: ccache-v1-${{ matrix.os }}-${{ matrix.arch }}-Release-${{ steps.tools.outputs.toolchain }}-${{ steps.skia.outputs.key }}-${{ needs.resolve.outputs.source }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-v1-${{ matrix.os }}-${{ matrix.arch }}-Release-${{ steps.tools.outputs.toolchain }}-${{ steps.skia.outputs.key }}-${{ needs.resolve.outputs.source }}-
+            ccache-v1-${{ matrix.os }}-${{ matrix.arch }}-Release-${{ steps.tools.outputs.toolchain }}-${{ steps.skia.outputs.key }}-
+
+      - name: Configure ccache
+        if: env.USE_CCACHE == 'ON'
+        run: |
+          export CCACHE_DIR="$PWD/.ccache"
+          export CCACHE_BASEDIR="$PWD/aseprite"
+          export CCACHE_COMPILERCHECK=content
+          mkdir -p "$CCACHE_DIR"
+          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_COMPILERCHECK=content\n' "$CCACHE_DIR" "$CCACHE_BASEDIR" >> "$GITHUB_ENV"
+          ccache --version
+          ccache --max-size=750M
+          ccache --zero-stats
 
       - name: Configure CMake
         working-directory: aseprite
@@ -158,10 +304,14 @@ jobs:
                 -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++
                 -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++) ;;
           esac
+          if [[ "$USE_CCACHE" == ON ]]; then
+            launcher=$(command -v ccache)
+            extra+=("-DCMAKE_C_COMPILER_LAUNCHER=$launcher" "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher")
+          fi
           cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            "-DCMAKE_BUILD_TYPE=$BUILD_TYPE" \
             -DLAF_BACKEND=skia -DENABLE_TESTS=OFF \
-            -DENABLE_SCRIPTING=ON -DENABLE_CCACHE=OFF \
+            -DENABLE_SCRIPTING=ON "-DENABLE_CCACHE=$USE_CCACHE" \
             "-DSKIA_DIR=$skia" \
             "-DSKIA_LIBRARY_DIR=$skia/out/Release-$ARCH" \
             "-DSKIA_LIBRARY=$skia/out/Release-$ARCH/$lib" \
@@ -169,7 +319,12 @@ jobs:
 
       - name: Compile Aseprite
         working-directory: aseprite
-        run: cmake --build build --target aseprite --parallel 3
+        env:
+          JOBS: ${{ steps.tools.outputs.jobs }}
+        run: |
+          start=$(date +%s)
+          cmake --build build --target aseprite --parallel "$JOBS"
+          printf 'Compilation: %s seconds\n' "$(( $(date +%s) - start ))" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stage executable or app bundle
         run: |
@@ -182,9 +337,16 @@ jobs:
             test -d "$app/Contents/Resources/data"
             if [[ "$PACKAGE" == app ]]; then
               ditto "$app" "$stage/Aseprite.app"
+              # Materialize links that point outside the staged bundle, if present.
+              for rel in Contents/MacOS/aseprite Contents/Resources/data; do
+                if [[ -L "$stage/Aseprite.app/$rel" ]]; then
+                  rm "$stage/Aseprite.app/$rel"
+                  cp -RL "$app/$rel" "$stage/Aseprite.app/$rel"
+                fi
+              done
             else
-              cp -p "$app/Contents/MacOS/aseprite" "$stage/aseprite"
-              cp -R "$app/Contents/Resources/data" "$stage/data"
+              cp -Lp "$app/Contents/MacOS/aseprite" "$stage/aseprite"
+              cp -RL "$app/Contents/Resources/data" "$stage/data"
             fi
           elif [[ "$PLATFORM" == windows ]]; then
             cp -p "$bin/aseprite.exe" "$stage/aseprite.exe"
@@ -288,12 +450,40 @@ jobs:
           archive: false
           if-no-files-found: error
           overwrite: true
-          retention-days: 7
+          retention-days: ${{ inputs.keep_artifacts && 7 || 1 }}
+
+      - name: Build timing and cache statistics
+        if: always()
+        env:
+          SKIA_HIT: ${{ steps.skia-cache.outputs.cache-hit }}
+          COMPILER_MATCH: ${{ steps.compiler-cache.outputs.cache-matched-key }}
+        run: |
+          {
+            echo '### Build performance'
+            echo "Build type: $BUILD_TYPE"
+            echo "Skia exact cache hit: ${SKIA_HIT:-not restored}"
+            echo "Compiler cache restored: ${COMPILER_MATCH:-no}"
+            if [[ -n "${BUILD_STARTED:-}" ]]; then
+              echo "Build steps elapsed (before cache save): $(( $(date +%s) - BUILD_STARTED )) seconds"
+            fi
+            if [[ "$USE_CCACHE" == ON ]] && command -v ccache >/dev/null && [[ -n "${CCACHE_DIR:-}" ]]; then
+              echo '```'
+              ccache --show-stats || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save compiler cache after successful build
+        if: success() && env.USE_CCACHE == 'ON' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   publish:
     name: Publish GitHub release
     needs: [resolve, build]
-    if: ${{ success() }}
+    if: ${{ success() && needs.resolve.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -302,6 +492,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.resolve.outputs.tag }}
+      FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+      SOURCE: ${{ needs.resolve.outputs.source }}
       CHANNEL: ${{ inputs.channel }}
       TARGET: ${{ inputs.target }}
       PACKAGE: ${{ inputs.package }}
@@ -316,24 +508,28 @@ jobs:
 
       - name: Create release with binary assets
         run: |
-          # Check current visibility too, not just the original event payload.
           shopt -s nullglob
           files=(dist/Aseprite-"$TAG"-*.zip)
-          expected=1
-          if [[ "$TARGET" == all ]]; then expected=3; fi
-          if [[ "${#files[@]}" != "$expected" ]]; then
-            echo "::error::Expected $expected ZIP packages, found ${#files[@]}."
+          expected=("dist/Aseprite-$TAG-macos-arm64-$PACKAGE.zip")
+          if [[ "$TARGET" == all ]]; then
+            expected+=("dist/Aseprite-$TAG-windows-x64-$PACKAGE.zip" "dist/Aseprite-$TAG-linux-x64-$PACKAGE.zip")
+          fi
+          if [[ "${#files[@]}" != "${#expected[@]}" ]]; then
+            echo "::error::Expected ${#expected[@]} ZIP packages, found ${#files[@]}."
             exit 1
           fi
+          for file in "${expected[@]}"; do test -s "$file"; done
           for file in "${files[@]}"; do unzip -tq "$file"; done
           release_tag="aseprite-$TAG-$TARGET-$PACKAGE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           flags=()
           if [[ "$CHANNEL" == beta || "$TAG" == *-* ]]; then
             flags+=(--prerelease --latest=false)
           fi
+          notes=$(printf 'Personal-use build of upstream Aseprite %s.\n\nSource commit: %s\nBuild fingerprint: %s\nWorkflow run: %s/%s/actions/runs/%s\n' \
+            "$TAG" "$SOURCE" "$FINGERPRINT" "$GITHUB_SERVER_URL" "$GH_REPO" "$GITHUB_RUN_ID")
           url=$(gh release create "$release_tag" "${files[@]}" \
             --target "$GITHUB_SHA" \
             --title "Aseprite $TAG ($TARGET $PACKAGE)" \
-            --notes "Personal-use build of upstream Aseprite $TAG. Workflow run: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID" \
+            --notes "$notes" \
             "${flags[@]}")
-          printf '\n### Private release\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+          printf '\n### GitHub release\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
