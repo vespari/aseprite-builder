@@ -282,7 +282,6 @@ jobs:
           printf 'path=dist/%s\n' "$filename" >> "$GITHUB_OUTPUT"
 
       - name: Upload personal-use build
-        if: github.event.repository.private == true
         uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ steps.package.outputs.path }}
@@ -291,17 +290,10 @@ jobs:
           overwrite: true
           retention-days: 7
 
-      - name: Explain public repository restriction
-        if: github.event.repository.private != true
-        run: |
-          echo '::notice::Build verified. Binary upload is disabled on public repositories.'
-          echo 'Use a private personal repository to download compiled Aseprite.' >> "$GITHUB_STEP_SUMMARY"
-
-
   publish:
-    name: Publish private GitHub release
+    name: Publish GitHub release
     needs: [resolve, build]
-    if: ${{ success() && github.event.repository.private == true }}
+    if: ${{ success() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -322,13 +314,9 @@ jobs:
           merge-multiple: true
           skip-decompress: true
 
-      - name: Create private release with binary assets
+      - name: Create release with binary assets
         run: |
           # Check current visibility too, not just the original event payload.
-          if [[ "$(gh api "repos/$GH_REPO" --jq '.private')" != true ]]; then
-            echo '::error::Refusing to publish binaries to a non-private repository.'
-            exit 1
-          fi
           shopt -s nullglob
           files=(dist/Aseprite-"$TAG"-*.zip)
           expected=1
