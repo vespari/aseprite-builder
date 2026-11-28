@@ -1,0 +1,351 @@
+name: Reusable Aseprite build
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      package:
+        type: string
+        required: true
+      version:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      matrix: ${{ steps.release.outputs.matrix }}
+    steps:
+      - name: Resolve upstream release and build targets
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          TARGET: ${{ inputs.target }}
+          PACKAGE: ${{ inputs.package }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$CHANNEL" in stable|beta) ;; *) exit 1 ;; esac
+          case "$PACKAGE" in executable|app) ;; *) exit 1 ;; esac
+          if [[ -n "$VERSION" ]]; then
+            tag="$VERSION"
+            [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+(-[A-Za-z0-9.-]+)?$ ]]
+            gh api "repos/aseprite/aseprite/releases/tags/$tag" --jq '.tag_name' >/dev/null
+          elif [[ "$CHANNEL" == stable ]]; then
+            tag=$(gh api repos/aseprite/aseprite/releases/latest --jq '.tag_name')
+          else
+            tag=$(gh api --paginate 'repos/aseprite/aseprite/releases?per_page=100' |
+              jq -sr '[.[][] | select(.prerelease and (.draft | not)) |
+                select(.tag_name | test("-beta"; "i"))] |
+                sort_by(.published_at) | last | .tag_name // empty')
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+(\.[0-9]+)+(-[A-Za-z0-9.-]+)?$ ]]; then
+            echo '::error::No valid upstream release tag found.'
+            exit 1
+          fi
+          case "$TARGET:$PACKAGE" in
+            all:executable)
+              matrix='{"include":[{"os":"windows-2022","arch":"x64","platform":"windows"},{"os":"ubuntu-24.04","arch":"x64","platform":"linux"},{"os":"macos-15","arch":"arm64","platform":"macos"}]}' ;;
+            macos:app|macos:executable)
+              matrix='{"include":[{"os":"macos-15","arch":"arm64","platform":"macos"}]}' ;;
+            *) echo '::error::Unsupported target/package combination.'; exit 1 ;;
+          esac
+          printf 'tag=%s\nmatrix=%s\n' "$tag" "$matrix" >> "$GITHUB_OUTPUT"
+          printf '### Aseprite %s (%s)\n' "$tag" "$CHANNEL" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: ${{ matrix.platform }}-${{ matrix.arch }} (${{ inputs.package }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      PACKAGE: ${{ inputs.package }}
+    steps:
+      - name: Checkout exact upstream source and submodules
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: aseprite/aseprite
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          path: aseprite
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang g++ ninja-build unzip zip xvfb xauth \
+            libpixman-1-dev libfreetype6-dev libharfbuzz-dev zlib1g-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
+            libfontconfig1-dev libssl-dev
+
+      - name: Set up Visual C++
+        if: runner.os == 'Windows'
+        uses: TheMrMilchmann/setup-msvc-dev@v4.1.0
+        with:
+          arch: x64
+
+      - name: Check build tools and architecture
+        run: |
+          cmake --version
+          ninja --version
+          git --version
+          if [[ "$PLATFORM" == macos ]]; then
+            [[ "$(uname -m)" == arm64 ]]
+            xcodebuild -version
+          fi
+
+      - name: Download the matching Skia build
+        working-directory: aseprite
+        run: |
+          url=$(bash laf/misc/skia-url.sh release "$PLATFORM" "$ARCH" | xargs)
+          case "$url" in
+            https://github.com/aseprite/skia/releases/download/*/*.zip) ;;
+            *) echo "::error::Unexpected Skia URL: $url"; exit 1 ;;
+          esac
+          curl --fail --location --retry 3 --ssl-revoke-best-effort \
+            --output skia.zip "$url"
+          unzip -q skia.zip -d skia
+          rm skia.zip
+          lib=libskia.a
+          if [[ "$PLATFORM" == windows ]]; then lib=skia.lib; fi
+          test -f "skia/out/Release-$ARCH/$lib"
+          printf 'Skia: %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure CMake
+        working-directory: aseprite
+        run: |
+          skia="$PWD/skia"
+          lib=libskia.a
+          extra=()
+          case "$PLATFORM" in
+            windows)
+              skia=$(cygpath -m "$skia")
+              lib=skia.lib
+              compiler=$(command -v cl.exe)
+              msvc=$(cygpath -m "$(dirname "$compiler")")
+              extra+=("-DCMAKE_C_COMPILER=$msvc/cl.exe"
+                "-DCMAKE_CXX_COMPILER=$msvc/cl.exe"
+                "-DCMAKE_LINKER=$msvc/link.exe" "-DCMAKE_AR=$msvc/lib.exe") ;;
+            macos)
+              extra+=(-DCMAKE_OSX_ARCHITECTURES=arm64
+                -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+                "-DCMAKE_OSX_SYSROOT=$(xcrun --sdk macosx --show-sdk-path)"
+                -DPNG_ARM_NEON:STRING=on) ;;
+            linux)
+              extra+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+                -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++
+                -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++) ;;
+          esac
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DLAF_BACKEND=skia -DENABLE_TESTS=OFF \
+            -DENABLE_SCRIPTING=ON -DENABLE_CCACHE=OFF \
+            "-DSKIA_DIR=$skia" \
+            "-DSKIA_LIBRARY_DIR=$skia/out/Release-$ARCH" \
+            "-DSKIA_LIBRARY=$skia/out/Release-$ARCH/$lib" \
+            "${extra[@]}"
+
+      - name: Compile Aseprite
+        working-directory: aseprite
+        run: cmake --build build --target aseprite --parallel 3
+
+      - name: Stage executable or app bundle
+        run: |
+          bin="$PWD/aseprite/build/bin"
+          stage="$PWD/stage"
+          mkdir -p "$stage"
+          if [[ "$PLATFORM" == macos ]]; then
+            app="$bin/Aseprite.app"
+            test -x "$app/Contents/MacOS/aseprite"
+            test -d "$app/Contents/Resources/data"
+            if [[ "$PACKAGE" == app ]]; then
+              ditto "$app" "$stage/Aseprite.app"
+            else
+              cp -p "$app/Contents/MacOS/aseprite" "$stage/aseprite"
+              cp -R "$app/Contents/Resources/data" "$stage/data"
+            fi
+          elif [[ "$PLATFORM" == windows ]]; then
+            cp -p "$bin/aseprite.exe" "$stage/aseprite.exe"
+            cp -R "$bin/data" "$stage/data"
+            printf '# Aseprite portable configuration\n' > "$stage/aseprite.ini"
+          else
+            cp -p "$bin/aseprite" "$stage/aseprite"
+            cp -R "$bin/data" "$stage/data"
+          fi
+          # Keep translation files, not their Git checkout metadata.
+          find "$stage" -name .git -prune -exec rm -rf {} +
+
+      - name: Complete macOS app resources and sign locally
+        if: runner.os == 'macOS' && inputs.package == 'app'
+        run: |
+          app="$PWD/stage/Aseprite.app"
+          resources="$app/Contents/Resources"
+          # Preserve any upstream ICNS files; generate valid icons from PNGs if needed.
+          for pair in Aseprite:ase Document:doc Extension:ext; do
+            name=${pair%%:*}
+            prefix=${pair##*:}
+            png="$resources/data/icons/${prefix}256.png"
+            if [[ -f "$resources/$name.icns" ]]; then continue; fi
+            if [[ ! -f "$png" ]]; then
+              echo "::warning::No source PNG for $name.icns"
+              continue
+            fi
+            temp=$(mktemp -d)
+            iconset="$temp/$name.iconset"
+            mkdir "$iconset"
+            for size in 16 32 128 256 512; do
+              sips -z "$size" "$size" "$png" --out \
+                "$iconset/icon_${size}x${size}.png" >/dev/null
+              double=$((size * 2))
+              sips -z "$double" "$double" "$png" --out \
+                "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$iconset" -o "$resources/$name.icns"
+            rm -rf "$temp"
+          done
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+
+      - name: Smoke test staged Aseprite
+        run: |
+          stage="$PWD/stage"
+          if [[ "$PLATFORM" == windows ]]; then
+            exe="$stage/aseprite.exe"
+            data="$stage/data"
+          elif [[ "$PACKAGE" == app ]]; then
+            exe="$stage/Aseprite.app/Contents/MacOS/aseprite"
+            data="$stage/Aseprite.app/Contents/Resources/data"
+          else
+            exe="$stage/aseprite"
+            data="$stage/data"
+          fi
+          test -f "$exe"
+          test -f "$data/strings/en.ini"
+          mkdir -p smoke/user
+          cd smoke
+          export ASEPRITE_USER_FOLDER="$PWD/user"
+          if [[ "$PLATFORM" == windows ]]; then
+            export ASEPRITE_USER_FOLDER=$(cygpath -m "$ASEPRITE_USER_FOLDER")
+          fi
+          cat > smoke.lua <<'LUA'
+          local sprite = Sprite(2, 2)
+          sprite:saveAs("smoke.png")
+          LUA
+          if [[ "$PLATFORM" == linux ]]; then
+            xvfb-run -a "$exe" --batch --script smoke.lua
+          else
+            "$exe" --batch --script smoke.lua
+          fi
+          test -s smoke.png
+          py=python3
+          if [[ "$PLATFORM" == windows ]]; then py=python; fi
+          "$py" -c 'import struct; f=open("smoke.png","rb"); h=f.read(24); assert h[:8]==b"\x89PNG\r\n\x1a\n" and struct.unpack(">II",h[16:24])==(2,2)'
+
+      - name: Create ZIP package
+        id: package
+        run: |
+          mkdir -p dist
+          filename="Aseprite-$TAG-$PLATFORM-$ARCH-$PACKAGE.zip"
+          archive="$PWD/dist/$filename"
+          if [[ "$PACKAGE" == app ]]; then
+            ditto -c -k --keepParent stage/Aseprite.app "$archive"
+          elif [[ "$PLATFORM" == windows ]]; then
+            python -c 'import shutil,sys; shutil.make_archive(sys.argv[1],"zip",sys.argv[2])' \
+              "${archive%.zip}" "$PWD/stage"
+          else
+            (cd stage && zip -qry "$archive" .)
+          fi
+          test -s "$archive"
+          printf 'path=dist/%s\n' "$filename" >> "$GITHUB_OUTPUT"
+
+      - name: Upload personal-use build
+        if: github.event.repository.private == true
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ steps.package.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Explain public repository restriction
+        if: github.event.repository.private != true
+        run: |
+          echo '::notice::Build verified. Binary upload is disabled on public repositories.'
+          echo 'Use a private personal repository to download compiled Aseprite.' >> "$GITHUB_STEP_SUMMARY"
+
+
+  publish:
+    name: Publish private GitHub release
+    needs: [resolve, build]
+    if: ${{ success() && github.event.repository.private == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      CHANNEL: ${{ inputs.channel }}
+      TARGET: ${{ inputs.target }}
+      PACKAGE: ${{ inputs.package }}
+    steps:
+      - name: Download verified ZIP packages
+        uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: Aseprite-*.zip
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Create private release with binary assets
+        run: |
+          # Check current visibility too, not just the original event payload.
+          if [[ "$(gh api "repos/$GH_REPO" --jq '.private')" != true ]]; then
+            echo '::error::Refusing to publish binaries to a non-private repository.'
+            exit 1
+          fi
+          shopt -s nullglob
+          files=(dist/Aseprite-"$TAG"-*.zip)
+          expected=1
+          if [[ "$TARGET" == all ]]; then expected=3; fi
+          if [[ "${#files[@]}" != "$expected" ]]; then
+            echo "::error::Expected $expected ZIP packages, found ${#files[@]}."
+            exit 1
+          fi
+          for file in "${files[@]}"; do unzip -tq "$file"; done
+          release_tag="aseprite-$TAG-$TARGET-$PACKAGE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          flags=()
+          if [[ "$CHANNEL" == beta || "$TAG" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          url=$(gh release create "$release_tag" "${files[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "Aseprite $TAG ($TARGET $PACKAGE)" \
+            --notes "Personal-use build of upstream Aseprite $TAG. Workflow run: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID" \
+            "${flags[@]}")
+          printf '\n### Private release\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
