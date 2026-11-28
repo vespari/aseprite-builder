@@ -48,6 +48,7 @@ jobs:
       fingerprint: ${{ steps.release.outputs.fingerprint }}
       skip: ${{ steps.release.outputs.skip }}
       private: ${{ steps.release.outputs.private }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
     steps:
       - name: Checkout builder configuration for fingerprint
         uses: actions/checkout@v7.0.1
@@ -72,7 +73,6 @@ jobs:
           if [[ -n "$VERSION" ]]; then
             tag="$VERSION"
             [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+(-[A-Za-z0-9.-]+)?$ ]]
-            gh api "repos/aseprite/aseprite/releases/tags/$tag" --jq '.tag_name' >/dev/null
           elif [[ "$CHANNEL" == stable ]]; then
             tag=$(gh api repos/aseprite/aseprite/releases/latest --jq '.tag_name')
           else
@@ -85,6 +85,9 @@ jobs:
             echo '::error::No valid upstream release tag found.'
             exit 1
           fi
+          # Explicit tag overrides may select a different release channel.
+          prerelease=$(gh api "repos/aseprite/aseprite/releases/tags/$tag" --jq '.prerelease')
+          [[ "$prerelease" == true || "$prerelease" == false ]]
           case "$TARGET:$PACKAGE" in
             all:executable)
               matrix='{"include":[{"os":"windows-2022","arch":"x64","platform":"windows"},{"os":"ubuntu-24.04","arch":"x64","platform":"linux"},{"os":"macos-15","arch":"arm64","platform":"macos"}]}' ;;
@@ -114,15 +117,15 @@ jobs:
               jq -sr --arg marker "Build fingerprint: $fingerprint" --argjson expected "$expected" '
                 [.[][] | select(.draft == false) |
                  select((.body // "" | split("\n") | index($marker)) != null) |
-                 select(([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | unique | sort) == ($expected | sort))] |
+                 select(($expected - [.assets[] | select(.state == "uploaded" and .size > 0) | .name]) | length == 0)] |
                 sort_by(.published_at) | last | .html_url // empty')
             if [[ -n "$existing" ]]; then
               skip=true
               printf '\n### Existing build reused\n%s\n\nEnable force_rebuild to compile again.\n' "$existing" >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-          printf 'tag=%s\nmatrix=%s\nsource=%s\nfingerprint=%s\nskip=%s\nprivate=%s\n' \
-            "$tag" "$matrix" "$source" "$fingerprint" "$skip" "$private" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nmatrix=%s\nsource=%s\nfingerprint=%s\nskip=%s\nprivate=%s\nprerelease=%s\n' \
+            "$tag" "$matrix" "$source" "$fingerprint" "$skip" "$private" "$prerelease" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.platform }}-${{ matrix.arch }} (${{ inputs.package }})
@@ -152,6 +155,51 @@ jobs:
           path: aseprite
           submodules: recursive
           persist-credentials: false
+
+      - name: Set internal Aseprite release version
+        working-directory: aseprite
+        run: |
+          py=python3
+          if [[ "$PLATFORM" == windows ]]; then py=python; fi
+          "$py" - "$TAG" <<'PYTHON'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)+(?:-[A-Za-z0-9.-]+)?", tag):
+              raise SystemExit(f"Invalid upstream version tag: {tag}")
+          version = tag[1:]
+          path = Path("src/ver/CMakeLists.txt")
+          source = path.read_text(encoding="utf-8")
+          pattern = r'^set\([ \t]*VERSION[ \t]+"[^"\r\n]+"[ \t]*\)[ \t]*$'
+          updated, count = re.subn(pattern, lambda _: f'set(VERSION "{version}")', source, flags=re.MULTILINE)
+          if count != 1:
+              raise SystemExit(f"Expected exactly one top-level VERSION assignment in {path}, found {count}")
+          path.write_text(updated, encoding="utf-8")
+          print(f"Internal Aseprite version: {version}")
+
+          # Windows stores a separate numeric and human-readable version in its PE resources.
+          if os.environ["PLATFORM"] == "windows":
+              parts = [int(n) for n in version.split("-", 1)[0].split(".")]
+              if len(parts) > 4 or any(n > 65535 for n in parts):
+                  raise SystemExit(f"Version cannot fit Windows VERSIONINFO: {version}")
+              numeric = ",".join(map(str, parts + [0] * (4 - len(parts))))
+              rc = Path("src/main/win/resources_win32.rc")
+              text = rc.read_text(encoding="utf-8")
+              for key in ("FILEVERSION", "PRODUCTVERSION"):
+                  text, count = re.subn(rf"(?m)^([ \t]*{key}[ \t]+)[0-9, \t]+$",
+                                        lambda m: m[1] + numeric, text)
+                  if count != 1:
+                      raise SystemExit(f"Unexpected Windows resource field: {key}")
+              for key in ("FileVersion", "ProductVersion"):
+                  text, count = re.subn(rf'(?m)^([ \t]*VALUE[ \t]+"{key}",[ \t]+)"[^"\r\n]+"',
+                                        lambda m: m[1] + '"' + version + '"', text)
+                  if count != 1:
+                      raise SystemExit(f"Unexpected Windows resource string: {key}")
+              rc.write_text(text, encoding="utf-8")
+          PYTHON
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -308,6 +356,10 @@ jobs:
             launcher=$(command -v ccache)
             extra+=("-DCMAKE_C_COMPILER_LAUNCHER=$launcher" "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher")
           fi
+          # Newer upstream releases can replace VERSION with a Git-derived -dev label.
+          if grep -Eq '^[[:space:]]*option\(UPDATE_VERSION_WITH_GIT([[:space:]]|$)' src/ver/CMakeLists.txt; then
+            extra+=(-DUPDATE_VERSION_WITH_GIT=OFF)
+          fi
           cmake -S . -B build -G Ninja \
             "-DCMAKE_BUILD_TYPE=$BUILD_TYPE" \
             -DLAF_BACKEND=skia -DENABLE_TESTS=OFF \
@@ -316,6 +368,11 @@ jobs:
             "-DSKIA_LIBRARY_DIR=$skia/out/Release-$ARCH" \
             "-DSKIA_LIBRARY=$skia/out/Release-$ARCH/$lib" \
             "${extra[@]}"
+
+      - name: Verify generated version before compiling
+        working-directory: aseprite
+        run: |
+          tr -d '\r' < build/src/ver/generated_version.h | grep -Fx -- "#define VERSION \"${TAG#v}\""
 
       - name: Compile Aseprite
         working-directory: aseprite
@@ -387,6 +444,41 @@ jobs:
             iconutil -c icns "$iconset" -o "$resources/$name.icns"
             rm -rf "$temp"
           done
+          python3 - "$app/Contents/Info.plist" "$TAG" <<'PYTHON'
+          import plistlib
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          version = sys.argv[2][1:]
+          match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?", version)
+          if not match:
+              raise SystemExit(f"Unsupported macOS bundle version format: {version}")
+          major, minor, patch, hotfix = (int(n or 0) for n in match.groups()[:4])
+          suffix = match[5]
+          # Apple version fields are numeric triples. Preserve the exact upstream
+          # version in an additional key. Encode hotfix/prerelease in the build field.
+          if hotfix >= 500:
+              raise SystemExit("Hotfix number exceeds bundle build encoding")
+          rank = 500 + hotfix
+          if suffix:
+              pre = re.fullmatch(r"(alpha|beta|rc)[.-]?(\d+)", suffix, re.I)
+              if not pre or hotfix:
+                  raise SystemExit(f"Unsupported prerelease bundle version: {version}")
+              number = int(pre[2])
+              if number >= 100:
+                  raise SystemExit("Prerelease number exceeds bundle build encoding")
+              rank = {"alpha": 0, "beta": 100, "rc": 200}[pre[1].lower()] + number
+          info = plistlib.loads(path.read_bytes())
+          info["CFBundleShortVersionString"] = f"{major}.{minor}.{patch}"
+          info["CFBundleVersion"] = f"{major}.{minor}.{patch * 1000 + rank}"
+          info["AsepriteUpstreamVersion"] = version
+          path.write_bytes(plistlib.dumps(info, sort_keys=False))
+          print("Bundle release:", info["CFBundleShortVersionString"])
+          print("Bundle build:", info["CFBundleVersion"])
+          print("Full upstream version:", version)
+          PYTHON
           plutil -lint "$app/Contents/Info.plist"
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
@@ -412,6 +504,20 @@ jobs:
           if [[ "$PLATFORM" == windows ]]; then
             export ASEPRITE_USER_FOLDER=$(cygpath -m "$ASEPRITE_USER_FOLDER")
           fi
+          # Check the executable itself, not the filename or release metadata.
+          if [[ "$PLATFORM" == linux ]]; then
+            actual=$(xvfb-run -a "$exe" --batch --version)
+          else
+            actual=$("$exe" --batch --version)
+          fi
+          actual=$(printf '%s' "$actual" | tr -d '\r')
+          expected="Aseprite ${TAG#v}"
+          printf 'Expected: %s\nActual: %s\n' "$expected" "$actual"
+          if ! grep -Fxq -- "$expected" <<< "$actual"; then
+            echo '::error::Compiled Aseprite version does not match the selected release tag.'
+            exit 1
+          fi
+          printf '\nVerified executable version: `%s`\n' "$expected" >> "$GITHUB_STEP_SUMMARY"
           cat > smoke.lua <<'LUA'
           local sprite = Sprite(2, 2)
           sprite:saveAs("smoke.png")
@@ -494,7 +600,7 @@ jobs:
       TAG: ${{ needs.resolve.outputs.tag }}
       FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
       SOURCE: ${{ needs.resolve.outputs.source }}
-      CHANNEL: ${{ inputs.channel }}
+      PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
       TARGET: ${{ inputs.target }}
       PACKAGE: ${{ inputs.package }}
     steps:
@@ -522,7 +628,7 @@ jobs:
           for file in "${files[@]}"; do unzip -tq "$file"; done
           release_tag="aseprite-$TAG-$TARGET-$PACKAGE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           flags=()
-          if [[ "$CHANNEL" == beta || "$TAG" == *-* ]]; then
+          if [[ "$PRERELEASE" == true ]]; then
             flags+=(--prerelease --latest=false)
           fi
           notes=$(printf 'Personal-use build of upstream Aseprite %s.\n\nSource commit: %s\nBuild fingerprint: %s\nWorkflow run: %s/%s/actions/runs/%s\n' \
